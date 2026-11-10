@@ -15,6 +15,7 @@ from homeassistant.components.climate import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -193,6 +194,7 @@ class WattsClimateEntity(CoordinatorEntity[WattsDataUpdateCoordinator], ClimateE
         self._device_id = device_id
         self._attr_unique_id = device_id
         device = coordinator.data[device_id]
+        self._last_device: WattsDevice = device
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, device_id)},
             name=device.name,
@@ -203,16 +205,23 @@ class WattsClimateEntity(CoordinatorEntity[WattsDataUpdateCoordinator], ClimateE
         )
 
     def _device(self) -> WattsDevice:
-        return self.coordinator.data[self._device_id]  # KeyError → available=False
+        # A device can vanish from a poll (removed, or failed validation).
+        # HA still reads capability attributes (hvac_modes, min_temp, ...) of
+        # unavailable entities, and an exception there aborts the coordinator's
+        # listener loop for every other entity — so fall back to the last
+        # known data instead of raising; `available` reports the truth.
+        device = (self.coordinator.data or {}).get(self._device_id)
+        if device is None:
+            return self._last_device
+        self._last_device = device
+        return device
 
     @property
     def available(self) -> bool:
         if not self.coordinator.last_update_success:
             return False
-        try:
-            return self._device().is_connected
-        except KeyError:
-            return False
+        device = (self.coordinator.data or {}).get(self._device_id)
+        return device is not None and device.is_connected
 
     @property
     def hvac_modes(self) -> list[HVACMode]:
@@ -255,17 +264,23 @@ class WattsClimateEntity(CoordinatorEntity[WattsDataUpdateCoordinator], ClimateE
     @property
     def min_temp(self) -> float:
         d = self._device()
-        return d.data.target.min if d.data and d.data.target else 40.0
+        if d.data and d.data.target and d.data.target.min is not None:
+            return d.data.target.min
+        return 40.0
 
     @property
     def max_temp(self) -> float:
         d = self._device()
-        return d.data.target.max if d.data and d.data.target else 95.0
+        if d.data and d.data.target and d.data.target.max is not None:
+            return d.data.target.max
+        return 95.0
 
     @property
     def target_temperature_step(self) -> float:
         d = self._device()
-        return d.data.target.steps if d.data and d.data.target else 1.0
+        if d.data and d.data.target and d.data.target.steps:
+            return d.data.target.steps
+        return 1.0
 
     @property
     def temperature_unit(self) -> str:
@@ -310,8 +325,20 @@ class WattsClimateEntity(CoordinatorEntity[WattsDataUpdateCoordinator], ClimateE
         else:
             temp = kwargs.get(ATTR_TEMPERATURE)
             mode = device_hvac_mode(device)
-            heat = temp if mode == HVACMode.HEAT else None
+            if mode == HVACMode.HEAT_COOL:
+                raise ServiceValidationError(
+                    "Auto mode needs target_temp_low and target_temp_high, "
+                    "not a single temperature"
+                )
+            # Mirrors device_target_temperature(): the cool setpoint in cool
+            # mode, the heat setpoint otherwise (including while off).
+            heat = temp if mode != HVACMode.COOL else None
             cool = temp if mode == HVACMode.COOL else None
+
+        if heat is None and cool is None:
+            # An empty Settings PATCH is accepted by the API and changes
+            # nothing — fail loudly instead of reporting success.
+            raise ServiceValidationError("No target temperature provided")
 
         await client.set_temperature(self._device_id, sched, heat, cool)
         await self.coordinator.async_request_refresh()
