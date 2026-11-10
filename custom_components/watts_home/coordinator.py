@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import timedelta
 from typing import Any
 
+from curl_cffi import CurlError
 from curl_cffi.requests import AsyncSession
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
@@ -14,7 +16,12 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .api import WattsApiClient, WattsApiError
-from .auth import WattsAuth, WattsAuthError, WattsTokenExpiredError
+from .auth import (
+    WattsAuth,
+    WattsAuthError,
+    WattsInvalidCredentialsError,
+    WattsTokenExpiredError,
+)
 from .models import WattsDevice
 from .const import (
     CONF_SCAN_INTERVAL,
@@ -48,9 +55,18 @@ class WattsDataUpdateCoordinator(DataUpdateCoordinator[dict[str, WattsDevice]]):
         )
         self._entry = entry
         self._session = session
+        self._token_lock = asyncio.Lock()
 
     async def _ensure_token(self) -> str:
-        """Return a valid access_token, refreshing or re-logging as needed."""
+        """Return a valid access_token, refreshing or re-logging as needed.
+
+        Serialised so a poll and a command landing together don't both
+        refresh / re-login with the same refresh token.
+        """
+        async with self._token_lock:
+            return await self._ensure_token_locked()
+
+    async def _ensure_token_locked(self) -> str:
         data: dict[str, Any] = dict(self._entry.data)
         expires_on: int = int(data.get("expires_on", 0))
 
@@ -69,8 +85,8 @@ class WattsDataUpdateCoordinator(DataUpdateCoordinator[dict[str, WattsDevice]]):
                 return str(data["access_token"])
             except WattsTokenExpiredError:
                 _LOGGER.debug("Refresh token expired, falling back to full re-login")
-            except WattsAuthError as exc:
-                raise ConfigEntryAuthFailed(str(exc)) from exc
+            # Any other WattsAuthError (e.g. HTTP 5xx) is transient: let it
+            # propagate so the poll fails with UpdateFailed and is retried.
 
         # Refresh token expired — attempt full re-login.
         _LOGGER.debug("Performing full re-login")
@@ -84,7 +100,10 @@ class WattsDataUpdateCoordinator(DataUpdateCoordinator[dict[str, WattsDevice]]):
             self.hass.config_entries.async_update_entry(self._entry, data=data)
             _LOGGER.debug("Full re-login succeeded")
             return str(data["access_token"])
-        except WattsAuthError as exc:
+        except WattsInvalidCredentialsError as exc:
+            # Only an explicit credential rejection is an auth failure.
+            # ConfigEntryAuthFailed stops polling until the entry is reloaded,
+            # so a transient login-server error must not raise it.
             raise ConfigEntryAuthFailed(str(exc)) from exc
 
     async def _async_update_data(self) -> dict[str, WattsDevice]:
@@ -104,6 +123,9 @@ class WattsDataUpdateCoordinator(DataUpdateCoordinator[dict[str, WattsDevice]]):
             raise
         except (WattsApiError, WattsAuthError) as exc:
             raise UpdateFailed(str(exc)) from exc
+        except CurlError as exc:
+            # Network / TLS / timeout errors from curl_cffi.
+            raise UpdateFailed(f"Network error: {exc}") from exc
 
     async def async_get_client(self) -> WattsApiClient:
         """Return an API client with a fresh token for command use."""

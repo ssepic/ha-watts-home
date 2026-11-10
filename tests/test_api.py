@@ -75,6 +75,7 @@ async def test_get_devices(client: WattsApiClient) -> None:  # type: ignore[vali
     assert len(devices) > 0
 
     device = devices[0]
-    assert "data" in device
-    assert "Mode" in device["data"]
-    assert "Target" in device["data"]
+    # get_devices returns typed WattsDevice models, not raw dicts.
+    assert device.data is not None
+    assert device.data.mode is not None
+    assert device.data.target is not None

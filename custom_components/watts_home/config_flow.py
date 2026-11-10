@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -10,7 +11,7 @@ from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 
 from .api import WattsApiClient, WattsApiError
-from .auth import WattsAuth, WattsAuthError
+from .auth import WattsAuth, WattsInvalidCredentialsError
 from .const import (
     CONF_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
@@ -18,6 +19,8 @@ from .const import (
     MAX_SCAN_INTERVAL,
     MIN_SCAN_INTERVAL,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 _STEP_SCHEMA = vol.Schema(
     {
@@ -49,9 +52,12 @@ class WattsHomeConfigFlow(ConfigFlow, domain=DOMAIN):
                     tokens = await WattsAuth.login(session, username, password)
                     client = WattsApiClient(session, tokens["access_token"])
                     user = await client.get_user_details()
-            except WattsAuthError:
+            except WattsInvalidCredentialsError:
                 errors["base"] = "invalid_auth"
             except (WattsApiError, Exception):  # noqa: BLE001
+                # Includes non-credential auth failures (server errors,
+                # network). The UI says "check the logs", so log it.
+                _LOGGER.exception("Unexpected error during Watts Home login")
                 errors["base"] = "unknown"
             else:
                 user_id: str = user.get("userId", username)

@@ -39,6 +39,14 @@ class WattsTokenExpiredError(WattsAuthError):
     """Raised when the refresh token is expired or rejected (4xx)."""
 
 
+class WattsInvalidCredentialsError(WattsAuthError):
+    """Raised only when the login server explicitly rejects the credentials.
+
+    Every other WattsAuthError (HTTP 5xx, missing cookies, unexpected
+    redirects) may be transient and must not be treated as bad credentials.
+    """
+
+
 def code_challenge(verifier: str) -> str:
     """Return the S256 PKCE code challenge for *verifier*."""
     digest = hashlib.sha256(verifier.encode()).digest()
@@ -147,7 +155,7 @@ class WattsAuth:
             raise WattsAuthError(f"SelfAsserted POST failed: HTTP {resp.status_code}")
         result = resp.json()
         if result.get("status") != "200":
-            raise WattsAuthError(f"Credentials rejected: {resp.text}")
+            raise WattsInvalidCredentialsError(f"Credentials rejected: {resp.text}")
 
         _LOGGER.debug("Step 2 OK: credentials accepted")
 
@@ -225,7 +233,8 @@ class WattsAuth:
     async def refresh(session: AsyncSession, refresh_token: str) -> dict[str, Any]:
         """Use a refresh token to obtain new tokens.
 
-        Raises WattsTokenExpiredError if the server returns 4xx.
+        Raises WattsTokenExpiredError if the server returns 4xx, and a plain
+        WattsAuthError (transient) if it returns 5xx.
         """
         token_url = f"{AUTH_HOST}/tfp/{TENANT}/{POLICY}/oauth2/v2.0/token?haschrome=1"
         scope_encoded = SCOPE.replace(" ", "+")
@@ -246,6 +255,10 @@ class WattsAuth:
                 "User-Agent": BROWSER_UA,
             },
         )
+        if resp.status_code >= 500:
+            # Server-side outage, not an expired token: let the caller retry
+            # later instead of falling back to a full re-login.
+            raise WattsAuthError(f"Token refresh failed: HTTP {resp.status_code}")
         if resp.status_code >= 400:
             raise WattsTokenExpiredError(
                 f"Refresh token rejected: HTTP {resp.status_code} — {resp.text}"
